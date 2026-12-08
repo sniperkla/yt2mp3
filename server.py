@@ -176,9 +176,9 @@ footer{color:var(--muted);font-size:.78rem;text-align:center;margin-top:28px}
   </header>
 
   <section class="card">
-    <form class="input-group" onsubmit="convert(); return false;">
+    <form class="input-group">
       <input type="url" id="url" placeholder="https://www.youtube.com/watch?v=..." aria-label="YouTube link" required>
-      <button id="convert" type="submit">Convert</button>
+      <button id="convert" type="button">Convert</button>
     </form>
     <p class="hint">Supports youtube.com and youtu.be links. Files are kept for 1 hour.</p>
 
@@ -288,6 +288,9 @@ function poll(jobId) {
     });
   }, 2000);
 }
+
+// Bind the Convert button after the DOM exists; no inline onsubmit/onclick.
+document.getElementById('convert').addEventListener('click', convert);
 
 function reset() {
   var result = document.getElementById('result');
