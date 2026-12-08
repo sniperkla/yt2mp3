@@ -6,8 +6,10 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use axum::body::Body;
 use std::{
     collections::{HashMap, VecDeque},
+    io::SeekFrom,
     net::SocketAddr,
     path::{Path as StdPath, PathBuf},
     process::Stdio,
@@ -16,10 +18,12 @@ use std::{
 };
 use tokio::{
     fs,
+    io::{AsyncReadExt, AsyncSeekExt},
     process::Command,
     sync::{Mutex, Semaphore},
     time::timeout,
 };
+use tokio_util::io::ReaderStream;
 
 const YT_DLP: &str = "/config/.local/bin/yt-dlp";
 #[allow(dead_code)]
@@ -170,6 +174,102 @@ fn subprocess_path_env(cmd: &mut Command) {
     cmd.env("PATH", format!("/config/.local/bin:/config/.deno/bin:{}", old));
 }
 
+
+async fn probe_duration(path: &StdPath) -> Option<f64> {
+    let out = Command::new(FFMPEG).arg("-i").arg(path)
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).output().await.ok()?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    for part in text.split("Duration:").skip(1) {
+        let t = part.trim_start();
+        let mut it = t.split(|c: char| c == ',' || c.is_whitespace());
+        let h: f64 = it.next()?.parse().ok()?;
+        let m: f64 = it.next()?.strip_suffix(':')?.parse().ok()?;
+        let sec: f64 = it.next()?.parse().ok()?;
+        return Some(h * 3600.0 + m * 60.0 + sec);
+    }
+    None
+}
+
+async fn ffmpeg_encode(input: &StdPath, output: &StdPath, extra: &[&str]) -> Result<(), String> {
+    let mut ff = Command::new(FFMPEG);
+    ff.arg("-y");
+    for a in extra { ff.arg(a); }
+    ff.arg("-i").arg(input)
+      .arg("-codec:a").arg("libmp3lame").arg("-qscale:a").arg("2")
+      .arg("-map_metadata").arg("-1").arg("-vn").arg(output)
+      .stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = timeout(JOB_TIMEOUT, ff.output()).await
+        .map_err(|_| "Timeout (15 min)".to_string())?
+        .map_err(|e| format!("ffmpeg failed: {}", e))?;
+    if out.status.success() { Ok(()) } else {
+        Err(format!("ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr)))
+    }
+}
+
+async fn encode_mp3(input: &StdPath, output: &StdPath, tmpdir: &StdPath) -> Result<(), String> {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    if cores >= 2 {
+        if let Some(dur) = probe_duration(input).await {
+            if dur >= 60.0 {
+                let chunks = cores.min(4);
+                let seg = (dur / chunks as f64).ceil().max(1.0);
+                let chunk_dir = tmpdir.join("chunks");
+                let _ = fs::create_dir_all(&chunk_dir).await;
+                let in_s = input.to_string_lossy().to_string();
+                let mut set = tokio::task::JoinSet::new();
+                for i in 0..chunks {
+                    let start = seg * i as f64;
+                    let len = seg.min(dur - start).max(0.0);
+                    if len <= 0.0 { break; }
+                    let chunk_path = chunk_dir.join(format!("chunk_{:03}.mp3", i));
+                    let (in2, out2) = (in_s.clone(), chunk_path.clone());
+                    set.spawn(async move {
+                        let mut ff = Command::new(FFMPEG);
+                        ff.arg("-y").arg("-ss").arg(format!("{:.3}", start))
+                          .arg("-t").arg(format!("{:.3}", len))
+                          .arg("-i").arg(&in2)
+                          .arg("-vn").arg("-f").arg("mp3")
+                          .arg("-codec:a").arg("libmp3lame").arg("-qscale:a").arg("2")
+                          .arg("-write_xing").arg("0")
+                          .arg("-map_metadata").arg("-1").arg(&out2)
+                          .stdout(Stdio::piped()).stderr(Stdio::piped());
+                        let r = timeout(JOB_TIMEOUT, ff.output()).await;
+                        match r {
+                            Ok(Ok(o)) if o.status.success() => Ok(out2),
+                            _ => Err("chunk encode failed".to_string()),
+                        }
+                    });
+                }
+                let mut ok = true;
+                let mut parts: Vec<PathBuf> = Vec::new();
+                while let Some(res) = set.join_next().await {
+                    match res { Ok(Ok(p)) => parts.push(p), _ => { ok = false; break; } }
+                }
+                if ok && parts.len() > 1 {
+                    parts.sort();
+                    let list_path = tmpdir.join("concat.txt");
+                    let mut content = String::new();
+                    for p in &parts {
+                        content.push_str(&format!("file '{}'\n", p.display().to_string().replace('\'', "'\\''")));
+                    }
+                    if fs::write(&list_path, content).await.is_ok() {
+                        let mut cat = Command::new(FFMPEG);
+                        cat.arg("-y").arg("-f").arg("concat").arg("-safe").arg("0")
+                           .arg("-i").arg(&list_path)
+                           .arg("-codec:a").arg("copy").arg("-map_metadata").arg("-1")
+                           .arg(output).stdout(Stdio::piped()).stderr(Stdio::piped());
+                        if let Ok(Ok(o)) = timeout(JOB_TIMEOUT, cat.output()).await {
+                            if o.status.success() { return Ok(()); }
+                        }
+                    }
+                }
+                // fall through to single encode on any parallel failure
+            }
+        }
+    }
+    ffmpeg_encode(input, output, &[]).await
+}
+
 async fn run_job(state: AppState, job_id: String, url: String) {
     let _permit = match state.sem.clone().acquire_owned().await {
         Ok(p) => p,
@@ -186,10 +286,12 @@ async fn run_job(state: AppState, job_id: String, url: String) {
         if fs::create_dir_all(&tmpdir).await.is_err() {
             return Err("Cannot create temp dir".into());
         }
-        // yt-dlp (recipe unchanged from the Python version)
+        // yt-dlp (recipe unchanged from the Python version, plus chunked-download tuning)
         let mut cmd = Command::new(YT_DLP);
         cmd.arg("--no-playlist")
             .arg("-f").arg("bestaudio/best")
+            .arg("--concurrent-fragments").arg("8")
+            .arg("--http-chunk-size").arg("10485760")
             .arg("--cookies-from-browser").arg(format!("chrome:{}", COOKIE_PROFILE))
             .arg("--remote-components").arg("ejs:github")
             .arg("--ffmpeg-location").arg(FFMPEG)
@@ -226,7 +328,7 @@ async fn run_job(state: AppState, job_id: String, url: String) {
         let mut audio: Option<PathBuf> = None;
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.ends_with(".part") && !name.ends_with(".mp3") {
+            if !name.ends_with(".part") && !name.ends_with(".mp3") && !name.ends_with(".txt") {
                 audio = Some(entry.path());
                 break;
             }
@@ -242,24 +344,7 @@ async fn run_job(state: AppState, job_id: String, url: String) {
         fs::create_dir_all(&out_dir).await.map_err(|e| e.to_string())?;
         let mp3_path = out_dir.join(format!("{}.mp3", sanitize(&title)));
 
-        let mut ff = Command::new(FFMPEG);
-        ff.arg("-y").arg("-i").arg(&webm)
-            .arg("-codec:a").arg("libmp3lame")
-            .arg("-qscale:a").arg("2")
-            .arg("-map_metadata").arg("-1")
-            .arg("-vn").arg(&mp3_path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let ffout = timeout(JOB_TIMEOUT, ff.output())
-            .await
-            .map_err(|_| "Timeout (15 min)".to_string())?
-            .map_err(|e| format!("ffmpeg failed: {}", e))?;
-        if !ffout.status.success() {
-            return Err(format!(
-                "ffmpeg failed: {}",
-                String::from_utf8_lossy(&ffout.stderr)
-            ));
-        }
+        encode_mp3(&webm, &mp3_path, &tmpdir).await?;
 
         update_job(&state, &job_id, |j| {
             j.title = title.clone();
@@ -374,6 +459,7 @@ async fn api_status(
 async fn api_download(
     State(state): State<AppState>,
     Path(job_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
     let job = {
         let jobs = state.jobs.lock().await;
@@ -400,29 +486,62 @@ async fn api_download(
                 .into_response()
         }
     };
-    let bytes = match fs::read(&path).await {
-        Ok(b) => b,
+    let mut file = match fs::File::open(&path).await {
+        Ok(f) => f,
         Err(_) => {
             return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "MP3 not found"})))
                 .into_response()
         }
     };
+    let total = file.metadata().await.map(|m| m.len()).unwrap_or(0);
     let download_name = if job.title.is_empty() {
-        path.file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "audio.mp3".into())
+        path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "audio.mp3".into())
     } else {
         format!("{}.mp3", sanitize(&job.title))
     };
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, "audio/mpeg".parse().unwrap());
-    // inline (not attachment) so the in-browser preview player can stream it;
-    // the Download button's `download` attribute still saves it as download_name.
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        format!("inline; filename=\"{}\"", download_name).parse().unwrap(),
-    );
-    (headers, bytes).into_response()
+
+    // Parse single Range header ("bytes=START-END" / "bytes=START-" / "bytes=-N")
+    let mut status = StatusCode::OK;
+    let mut start: u64 = 0;
+    let mut end: u64 = total.saturating_sub(1);
+    if let Some(range) = headers.get("range").and_then(|v| v.to_str().ok()) {
+        if let Some(spec) = range.strip_prefix("bytes=") {
+            let spec = spec.trim();
+            let parsed: Option<(u64, u64)> = (|| -> Option<(u64, u64)> {
+                if let Some(suf) = spec.strip_prefix('-') {
+                    let n: u64 = suf.parse().ok()?;
+                    if n == 0 || total == 0 { return None; }
+                    Some((total.saturating_sub(n), end))
+                } else if let Some((x, y)) = spec.split_once('-') {
+                    let lo: u64 = x.trim().parse().ok()?;
+                    let hi: u64 = if y.trim().is_empty() { end } else { y.trim().parse().ok()? };
+                    Some((lo, hi.min(end)))
+                } else { None }
+            })();
+            match parsed {
+                Some((a, b)) if a <= b && a < total => { start = a; end = b; status = StatusCode::PARTIAL_CONTENT; }
+                _ => {
+                    let mut h = HeaderMap::new();
+                    h.insert(header::CONTENT_RANGE, format!("bytes */{}", total).parse().unwrap());
+                    return (StatusCode::RANGE_NOT_SATISFIABLE, h).into_response();
+                }
+            }
+        }
+    }
+    if file.seek(SeekFrom::Start(start)).await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "Seek failed"}))).into_response();
+    }
+    let len = if total == 0 { 0 } else { end + 1 - start };
+    let stream = ReaderStream::new(file.take(len));
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, "audio/mpeg".parse().unwrap());
+    h.insert(header::CONTENT_DISPOSITION, format!("inline; filename=\"{}\"", download_name).parse().unwrap());
+    h.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    h.insert(header::CONTENT_LENGTH, len.to_string().parse().unwrap());
+    if status == StatusCode::PARTIAL_CONTENT {
+        h.insert(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, total).parse().unwrap());
+    }
+    (status, h, Body::from_stream(stream)).into_response()
 }
 
 #[tokio::main]
