@@ -196,7 +196,7 @@ async fn ffmpeg_encode(input: &StdPath, output: &StdPath, extra: &[&str]) -> Res
     ff.arg("-y");
     for a in extra { ff.arg(a); }
     ff.arg("-i").arg(input)
-      .arg("-codec:a").arg("libmp3lame").arg("-qscale:a").arg("2")
+      .arg("-codec:a").arg("libmp3lame").arg("-qscale:a").arg("3")
       .arg("-map_metadata").arg("-1").arg("-vn").arg(output)
       .stdout(Stdio::piped()).stderr(Stdio::piped());
     let out = timeout(JOB_TIMEOUT, ff.output()).await
@@ -230,7 +230,7 @@ async fn encode_mp3(input: &StdPath, output: &StdPath, tmpdir: &StdPath) -> Resu
                           .arg("-t").arg(format!("{:.3}", len))
                           .arg("-i").arg(&in2)
                           .arg("-vn").arg("-f").arg("mp3")
-                          .arg("-codec:a").arg("libmp3lame").arg("-qscale:a").arg("2")
+                          .arg("-codec:a").arg("libmp3lame").arg("-qscale:a").arg("3")
                           .arg("-write_xing").arg("0")
                           .arg("-map_metadata").arg("-1").arg(&out2)
                           .stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -309,7 +309,7 @@ async fn stream_convert(
     ff.arg("-y").arg("-v").arg("error")
         .arg("-i").arg("pipe:0")
         .arg("-vn")
-        .arg("-codec:a").arg("libmp3lame").arg("-qscale:a").arg("2")
+        .arg("-codec:a").arg("libmp3lame").arg("-qscale:a").arg("3")
         .arg("-map_metadata").arg("-1")
         .arg(mp3_path)
         .stdin(Stdio::piped())
@@ -395,48 +395,9 @@ async fn stream_convert(
     Ok(title)
 }
 
-async fn run_job(state: AppState, job_id: String, url: String) {
-    let _permit = match state.sem.clone().acquire_owned().await {
-        Ok(p) => p,
-        Err(_) => return,
-    };
-    update_job(&state, &job_id, |j| {
-        j.state = "running".into();
-        j.log(&format!("START {}", j.url.clone()));
-    })
-    .await;
 
-    let tmpdir = std::env::temp_dir().join(format!("ytmp3_{}_{}", job_id, now_ms()));
-    let result: Result<(), String> = async {
-        if fs::create_dir_all(&tmpdir).await.is_err() {
-            return Err("Cannot create temp dir".into());
-        }
-
-        // Primary path: stream straight from the link into the encoder (no intermediate file).
-        // Falls back to download-then-convert below on any streaming failure (except login expiry).
-        {
-            let out_dir0 = StdPath::new(APP_DIR).join("output").join(&job_id);
-            let _ = fs::create_dir_all(&out_dir0).await;
-            let stream_mp3 = out_dir0.join(".streaming.mp3");
-            match stream_convert(&state, &job_id, &url, &tmpdir, &stream_mp3).await {
-                Ok(title) => {
-                    let final_path = out_dir0.join(format!("{}.mp3", sanitize(&title)));
-                    fs::rename(&stream_mp3, &final_path).await.map_err(|e| e.to_string())?;
-                    update_job(&state, &job_id, |j| {
-                        j.title = title.clone();
-                        j.result_path = Some(final_path.to_string_lossy().to_string());
-                        j.log(&format!("DONE -> {}", final_path.display()));
-                    }).await;
-                    return Ok(());
-                }
-                Err(e) if e.starts_with("Session expired") => return Err(e),
-                Err(e) => {
-                    update_job(&state, &job_id, |j| j.log(&format!("Direct streaming failed ({}); falling back to download-then-convert...", e))).await;
-                    let _ = fs::remove_file(&stream_mp3).await;
-                    let _ = fs::remove_file(tmpdir.join("-.info.json")).await;
-                }
-            }
-        }
+/// Download the audio to a temp file, then encode (parallel chunks for longer audio).
+async fn download_convert(state: &AppState, job_id: String, url: &str, tmpdir: &StdPath) -> Result<(), String> {
         // yt-dlp (recipe unchanged from the Python version, plus chunked-download tuning)
         let mut cmd = Command::new(YT_DLP);
         cmd.arg("--no-playlist")
@@ -449,7 +410,7 @@ async fn run_job(state: AppState, job_id: String, url: String) {
             .arg("--ffmpeg-location").arg(FFMPEG)
             .arg("--js-runtimes").arg("deno")
             .arg("-o").arg("%(title)s.%(ext)s")
-            .arg(&url)
+            .arg(url)
             .current_dir(&tmpdir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -550,6 +511,55 @@ async fn run_job(state: AppState, job_id: String, url: String) {
         })
         .await;
         Ok(())
+}
+
+async fn run_job(state: AppState, job_id: String, url: String) {
+    let _permit = match state.sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    update_job(&state, &job_id, |j| {
+        j.state = "running".into();
+        j.log(&format!("START {}", j.url.clone()));
+    })
+    .await;
+
+    let tmpdir = std::env::temp_dir().join(format!("ytmp3_{}_{}", job_id, now_ms()));
+    let result: Result<(), String> = async {
+        if fs::create_dir_all(&tmpdir).await.is_err() {
+            return Err("Cannot create temp dir".into());
+        }
+
+        // Primary path: download, then parallel-chunk encode (fastest total time on this CPU).
+        // Streaming is the fallback if the download path fails (except login expiry, which is fatal).
+        match download_convert(&state, job_id.clone(), &url, &tmpdir).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.starts_with("Session expired") => Err(e),
+            Err(e) => {
+                update_job(&state, &job_id, |j| j.log(&format!("Download path failed ({}); falling back to direct streaming...", e))).await;
+                let _ = fs::remove_file(tmpdir.join("-.info.json")).await;
+                let out_dir0 = StdPath::new(APP_DIR).join("output").join(&job_id);
+                let _ = fs::create_dir_all(&out_dir0).await;
+                let stream_mp3 = out_dir0.join(".streaming.mp3");
+                match stream_convert(&state, &job_id, &url, &tmpdir, &stream_mp3).await {
+                    Ok(title) => {
+                        let final_path = out_dir0.join(format!("{}.mp3", sanitize(&title)));
+                        match fs::rename(&stream_mp3, &final_path).await {
+                            Ok(()) => {
+                                update_job(&state, &job_id, |j| {
+                                    j.title = title.clone();
+                                    j.result_path = Some(final_path.to_string_lossy().to_string());
+                                    j.log(&format!("DONE -> {}", final_path.display()));
+                                }).await;
+                                Ok(())
+                            }
+                            Err(re) => Err(re.to_string()),
+                        }
+                    }
+                    Err(e2) => Err(e2),
+                }
+            }
+        }
     }
     .await;
 
