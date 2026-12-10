@@ -246,45 +246,89 @@ function convert() {
   });
 }
 
-function poll(jobId) {
+function applyStatus(data, finish) {
   var btn = document.getElementById('convert');
   var status = document.getElementById('status');
-  var timer = setInterval(function(){
+  if (data.error && !data.state) {
+    setStatus('<div class="badge error">Error</div><div class="line">' + data.error + '</div>');
+    btn.disabled = false;
+    finish();
+    return true;
+  }
+  if (data.state === 'done') {
+    status.className = 'status hide';
+    var result = document.getElementById('result');
+    var titleEl = document.getElementById('songTitle');
+    var preview = document.getElementById('preview');
+    var download = document.getElementById('download');
+    titleEl.textContent = data.title || 'Your audio is ready';
+    preview.src = '/api/download/' + data.id;
+    download.href = '/api/download/' + data.id;
+    download.setAttribute('download', (data.title || 'audio') + '.mp3');
+    result.className = 'result';
+    btn.disabled = false;
+    finish();
+    return true;
+  }
+  if (data.state === 'error') {
+    setStatus('<div class="badge error">Error</div><div class="line">' + (data.error || 'Conversion failed') + '</div>');
+    btn.disabled = false;
+    finish();
+    return true;
+  }
+  var msg = 'State: ' + data.state + '\n';
+  if (data.log && data.log.length) {
+    msg += '\n' + data.log.slice(-8).join('\n');
+  }
+  var line = document.querySelector('#status .line');
+  if (line) line.textContent = msg;
+  return false;
+}
+
+function poll(jobId) {
+  var gotMessage = false;
+  var finished = false;
+  var es = null;
+  try { es = new EventSource('/api/events/' + jobId); } catch (e) { es = null; }
+  if (!es) { pollFallback(jobId); return; }
+  es.onmessage = function(ev) {
+    gotMessage = true;
+    var data;
+    try { data = JSON.parse(ev.data); } catch (e) { return; }
+    if (data.id && !data.state) data.id = jobId;
+    applyStatus(data, function() {
+      if (!finished) { finished = true; try { es.close(); } catch (e) {} }
+    });
+  };
+  es.onerror = function() {
+    if (finished) return;
+    if (es.readyState === EventSource.CLOSED && !gotMessage) {
+      finished = true;
+      try { es.close(); } catch (e) {}
+      pollFallback(jobId);
+    }
+  };
+  // If the stream never answers (older backend), fall back to fetch polling.
+  setTimeout(function() {
+    if (!gotMessage && !finished) {
+      finished = true;
+      try { es.close(); } catch (e) {}
+      pollFallback(jobId);
+    }
+  }, 5000);
+}
+
+function pollFallback(jobId) {
+  var timer = setInterval(function() {
     fetch('/api/status/' + jobId)
-    .then(function(res){ return res.json(); })
-    .then(function(data){
-      if (data.state === 'done') {
-        clearInterval(timer);
-        status.className = 'status hide';
-        var result = document.getElementById('result');
-        var titleEl = document.getElementById('songTitle');
-        var preview = document.getElementById('preview');
-        var download = document.getElementById('download');
-        titleEl.textContent = data.title || 'Your audio is ready';
-        preview.src = '/api/download/' + jobId;
-        download.href = '/api/download/' + jobId;
-        download.setAttribute('download', (data.title || 'audio') + '.mp3');
-        result.className = 'result';
-        btn.disabled = false;
-        return;
-      }
-      if (data.state === 'error') {
-        clearInterval(timer);
-        setStatus('<div class="badge error">Error</div><div class="line">' + (data.error || 'Conversion failed') + '</div>');
-        btn.disabled = false;
-        return;
-      }
-      var msg = 'State: ' + data.state + '\n';
-      if (data.log && data.log.length) {
-        msg += '\n' + data.log.slice(-8).join('\n');
-      }
-      var line = document.querySelector('#status .line');
-      if (line) line.textContent = msg;
+    .then(function(res) { return res.json(); })
+    .then(function(data) {
+      if (applyStatus(data, function() { clearInterval(timer); })) { /* done */ }
     })
-    .catch(function(e){
+    .catch(function(e) {
       clearInterval(timer);
       setStatus('<div class="badge error">Error</div><div class="line">Poll failed: ' + e + '</div>');
-      btn.disabled = false;
+      document.getElementById('convert').disabled = false;
     });
   }, 2000);
 }

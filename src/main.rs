@@ -1,6 +1,7 @@
 use axum::{
     extract::{ConnectInfo, Path, State},
     http::{header, HeaderMap, StatusCode},
+    response::sse::{Event, KeepAlive, Sse},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -457,6 +458,48 @@ async fn api_status(
     }
 }
 
+
+async fn api_events(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(16);
+    let st = state.clone();
+    let id = job_id.clone();
+    tokio::spawn(async move {
+        let mut last = String::new();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(400));
+        loop {
+            ticker.tick().await;
+            let snapshot = {
+                let jobs = st.jobs.lock().await;
+                jobs.get(&id).cloned()
+            };
+            let (payload, terminal) = match snapshot {
+                Some(job) => {
+                    let done = job.state == "done" || job.state == "error";
+                    (serde_json::to_value(&job).unwrap_or(serde_json::Value::Null), done)
+                }
+                None => (serde_json::json!({"error": "Job not found"}), true),
+            };
+            let text = payload.to_string();
+            if text != last {
+                last = text;
+                if tx.send(Ok(Event::default().data(payload.to_string()))).await.is_err() {
+                    break;
+                }
+            }
+            if terminal {
+                break;
+            }
+        }
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)).text("ping"))
+        .into_response()
+}
+
 async fn api_download(
     State(state): State<AppState>,
     Path(job_id): Path<String>,
@@ -559,6 +602,7 @@ async fn main() {
         .route("/", get(index))
         .route("/api/convert", post(api_convert))
         .route("/api/status/{id}", get(api_status))
+        .route("/api/events/{id}", get(api_events))
         .route("/api/download/{id}", get(api_download))
         .with_state(state);
 
