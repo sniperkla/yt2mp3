@@ -290,6 +290,7 @@ async fn run_job(state: AppState, job_id: String, url: String) {
         let mut cmd = Command::new(YT_DLP);
         cmd.arg("--no-playlist")
             .arg("-f").arg("bestaudio/best")
+            .arg("--no-progress")
             .arg("--concurrent-fragments").arg("8")
             .arg("--http-chunk-size").arg("10485760")
             .arg("--cookies-from-browser").arg(format!("chrome:{}", COOKIE_PROFILE))
@@ -552,7 +553,7 @@ async fn main() {
     let state = AppState {
         jobs: Arc::new(Mutex::new(HashMap::new())),
         limiter: Arc::new(Mutex::new(HashMap::new())),
-        sem: Arc::new(Semaphore::new(2)),
+        sem: Arc::new(Semaphore::new(1)),
     };
     let app = Router::new()
         .route("/", get(index))
