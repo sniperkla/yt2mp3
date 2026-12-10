@@ -24,10 +24,10 @@ Details kept identical to the Python version: only youtube.com / youtu.be hosts,
 
 ## Speed / quality modes
 
-`POST /api/convert` accepts an optional `mode`: `fast`, `balanced` (default), or `best`.
+`POST /api/convert` accepts an optional `mode`: `fast` (default), `balanced`, or `best`.
 
 - **fast** — Shine encoder in fast mode (no psychoacoustic model), 192 kb/s CBR, parallel chunks. Roughly 2x faster than LAME here; slightly rougher quality.
-- **balanced** — Shine encoder at full quality (192 kb/s CBR). Comparable quality to LAME, faster.
+- **balanced** — Shine encoder at full quality (192 kb/s CBR). Comparable quality to LAME, faster. (Default is `fast`.)
 - **best** — LAME VBR q3, parallel chunks. Highest quality, slowest.
 
 Encoding pipeline: download audio to a temp file (streaming fallback if that fails), then encode in parallel chunks (one per core, minimum 60s audio) joined losslessly. If `bin/shineenc` is absent or fails, the server automatically uses LAME instead.

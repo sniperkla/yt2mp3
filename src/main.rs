@@ -730,7 +730,7 @@ async fn api_convert(
     let mode = match req.mode.as_deref() {
         Some("fast") => "fast".to_string(),
         Some("best") => "best".to_string(),
-        _ => "balanced".to_string(),
+        _ => "fast".to_string(),
     };
     let job_id = format!("conv-{}", now_ms());
     let job = Job::new(job_id.clone(), url.clone(), mode.clone());

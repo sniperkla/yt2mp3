@@ -201,8 +201,8 @@ footer{color:var(--muted);font-size:.78rem;text-align:center;margin-top:28px}
     <form class="input-group">
       <input type="url" id="url" placeholder="https://www.youtube.com/watch?v=..." aria-label="YouTube link" required>
       <select id="mode" aria-label="Speed and quality">
-        <option value="fast">⚡ Fastest</option>
-        <option value="balanced" selected>Balanced</option>
+        <option value="fast" selected>⚡ Fastest</option>
+        <option value="balanced">Balanced</option>
         <option value="best">Best quality</option>
       </select>
       <button id="convert" type="button">Convert</button>
