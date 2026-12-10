@@ -271,6 +271,130 @@ async fn encode_mp3(input: &StdPath, output: &StdPath, tmpdir: &StdPath) -> Resu
     ffmpeg_encode(input, output, &[]).await
 }
 
+
+/// Stream audio straight from YouTube into the encoder: yt-dlp stdout -> ffmpeg stdin -> MP3.
+/// No intermediate media file is downloaded. Title comes from the .info.json yt-dlp writes.
+/// Returns Ok(title) on success; Err("Session expired...") is fatal (no fallback), other errors fall back.
+async fn stream_convert(
+    state: &AppState,
+    job_id: &str,
+    url: &str,
+    tmpdir: &StdPath,
+    mp3_path: &StdPath,
+) -> Result<String, String> {
+    update_job(state, job_id, |j| j.log("Streaming directly from YouTube (no intermediate download)...")).await;
+
+    let mut cmd = Command::new(YT_DLP);
+    cmd.arg("--no-playlist")
+        .arg("-f").arg("bestaudio/best")
+        .arg("--no-progress")
+        .arg("--concurrent-fragments").arg("8")
+        .arg("--http-chunk-size").arg("10485760")
+        .arg("--cookies-from-browser").arg(format!("chrome:{}", COOKIE_PROFILE))
+        .arg("--remote-components").arg("ejs:github")
+        .arg("--ffmpeg-location").arg(FFMPEG)
+        .arg("--js-runtimes").arg("deno")
+        .arg("--write-info-json")
+        .arg("-o").arg("-")
+        .arg(url)
+        .current_dir(tmpdir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    subprocess_path_env(&mut cmd);
+    let mut yt = cmd.spawn().map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
+    let yt_stdout = yt.stdout.take().ok_or_else(|| "yt-dlp stdout missing".to_string())?;
+    let yt_stderr = yt.stderr.take().ok_or_else(|| "yt-dlp stderr missing".to_string())?;
+
+    let mut ff = Command::new(FFMPEG);
+    ff.arg("-y").arg("-v").arg("error")
+        .arg("-i").arg("pipe:0")
+        .arg("-vn")
+        .arg("-codec:a").arg("libmp3lame").arg("-qscale:a").arg("2")
+        .arg("-map_metadata").arg("-1")
+        .arg(mp3_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut ff_child = ff.spawn().map_err(|e| format!("Failed to run ffmpeg: {}", e))?;
+    // Pump yt-dlp's stdout into ffmpeg's stdin (the stream pipeline).
+    {
+        let mut ff_stdin = ff_child.stdin.take().ok_or_else(|| "ffmpeg stdin missing".to_string())?;
+        let mut yt_out = yt_stdout;
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut yt_out, &mut ff_stdin).await;
+        });
+    }
+    let ff_stderr = ff_child.stderr.take().ok_or_else(|| "ffmpeg stderr missing".to_string())?;
+
+    // Log yt-dlp stderr live; also collect it for the login check.
+    let st1 = state.clone(); let id1 = job_id.to_string();
+    let yt_err_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut lines = BufReader::new(yt_stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            buf.push_str(&line); buf.push('\n');
+            update_job(&st1, &id1, |j| j.log(&format!("STDERR: {}", line))).await;
+        }
+        buf
+    });
+    // Log ffmpeg errors live.
+    let st2 = state.clone(); let id2 = job_id.to_string();
+    let ff_err_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(ff_stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            update_job(&st2, &id2, |j| j.log(&format!("STDERR: {}", line))).await;
+        }
+    });
+    // Watch for the info json and publish the title as early as it appears.
+    let st3 = state.clone(); let id3 = job_id.to_string();
+    let info_path = tmpdir.join("-.info.json");
+    let title_task = tokio::spawn(async move {
+        for _ in 0..240 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Ok(text) = fs::read_to_string(&info_path).await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(t) = v.get("title").and_then(|x| x.as_str()) {
+                        if !t.is_empty() {
+                            let t = t.to_string();
+                            update_job(&st3, &id3, |j| { j.title = t; }).await;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let yt_status = match timeout(JOB_TIMEOUT, yt.wait()).await {
+        Err(_) => { let _ = yt.kill().await; return Err("Timeout (15 min)".to_string()); }
+        Ok(Err(e)) => return Err(format!("Failed to run yt-dlp: {}", e)),
+        Ok(Ok(st)) => st,
+    };
+    let ff_status = match timeout(JOB_TIMEOUT, ff_child.wait()).await {
+        Err(_) => { let _ = ff_child.kill().await; return Err("Timeout (15 min)".to_string()); }
+        Ok(Err(e)) => return Err(format!("ffmpeg failed: {}", e)),
+        Ok(Ok(st)) => st,
+    };
+    let _ = title_task.await;
+    let yt_err = yt_err_task.await.unwrap_or_default();
+    let _ = ff_err_task.await;
+    if yt_err.contains("Sign in to confirm") || yt_err.contains("LOGIN_REQUIRED") {
+        return Err("Session expired: YouTube requires sign-in. Ask the OpenBot agent to refresh the browser cookies.".into());
+    }
+    if !yt_status.success() || !ff_status.success() {
+        return Err(format!("stream failed (yt-dlp {}, ffmpeg {})", yt_status, ff_status));
+    }
+    match fs::metadata(mp3_path).await {
+        Ok(m) if m.len() > 0 => {}
+        _ => return Err("stream produced no MP3".into()),
+    }
+    let text = fs::read_to_string(tmpdir.join("-.info.json")).await.map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if title.is_empty() { return Err("no title from stream".into()); }
+    Ok(title)
+}
+
 async fn run_job(state: AppState, job_id: String, url: String) {
     let _permit = match state.sem.clone().acquire_owned().await {
         Ok(p) => p,
@@ -286,6 +410,32 @@ async fn run_job(state: AppState, job_id: String, url: String) {
     let result: Result<(), String> = async {
         if fs::create_dir_all(&tmpdir).await.is_err() {
             return Err("Cannot create temp dir".into());
+        }
+
+        // Primary path: stream straight from the link into the encoder (no intermediate file).
+        // Falls back to download-then-convert below on any streaming failure (except login expiry).
+        {
+            let out_dir0 = StdPath::new(APP_DIR).join("output").join(&job_id);
+            let _ = fs::create_dir_all(&out_dir0).await;
+            let stream_mp3 = out_dir0.join(".streaming.mp3");
+            match stream_convert(&state, &job_id, &url, &tmpdir, &stream_mp3).await {
+                Ok(title) => {
+                    let final_path = out_dir0.join(format!("{}.mp3", sanitize(&title)));
+                    fs::rename(&stream_mp3, &final_path).await.map_err(|e| e.to_string())?;
+                    update_job(&state, &job_id, |j| {
+                        j.title = title.clone();
+                        j.result_path = Some(final_path.to_string_lossy().to_string());
+                        j.log(&format!("DONE -> {}", final_path.display()));
+                    }).await;
+                    return Ok(());
+                }
+                Err(e) if e.starts_with("Session expired") => return Err(e),
+                Err(e) => {
+                    update_job(&state, &job_id, |j| j.log(&format!("Direct streaming failed ({}); falling back to download-then-convert...", e))).await;
+                    let _ = fs::remove_file(&stream_mp3).await;
+                    let _ = fs::remove_file(tmpdir.join("-.info.json")).await;
+                }
+            }
         }
         // yt-dlp (recipe unchanged from the Python version, plus chunked-download tuning)
         let mut cmd = Command::new(YT_DLP);
@@ -370,7 +520,7 @@ async fn run_job(state: AppState, job_id: String, url: String) {
         let mut audio: Option<PathBuf> = None;
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.ends_with(".part") && !name.ends_with(".mp3") && !name.ends_with(".txt") {
+            if !name.ends_with(".part") && !name.ends_with(".mp3") && !name.ends_with(".txt") && !name.ends_with(".json") {
                 audio = Some(entry.path());
                 break;
             }
