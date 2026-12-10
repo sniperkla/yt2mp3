@@ -500,6 +500,35 @@ async fn api_events(
         .into_response()
 }
 
+
+/// Build a Content-Disposition that never panics on non-ASCII titles:
+/// ASCII-safe filename= fallback plus RFC 5987 filename*=UTF-8'' for the real name.
+fn content_disposition(unicode_name: &str) -> String {
+    let mut ascii = String::new();
+    let mut prev_us = false;
+    for c in unicode_name.chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+            ascii.push(c);
+            prev_us = false;
+        } else if c == '_' || c.is_whitespace() {
+            if !prev_us { ascii.push('_'); }
+            prev_us = true;
+        }
+        // anything else (quotes, non-ASCII, punctuation) is dropped from the fallback
+    }
+    let ascii = ascii.trim_matches(|c| c == '.' || c == '_' || c == '-');
+    let ascii = if ascii.is_empty() || ascii == "mp3" { "audio.mp3".to_string() } else { ascii.to_string() };
+    let mut pct = String::new();
+    for b in unicode_name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+            pct.push(b as char);
+        } else {
+            pct.push_str(&format!("%{:02X}", b));
+        }
+    }
+    format!("inline; filename=\"{}\"; filename*=UTF-8''{}", ascii, pct)
+}
+
 async fn api_download(
     State(state): State<AppState>,
     Path(job_id): Path<String>,
@@ -579,7 +608,9 @@ async fn api_download(
     let stream = ReaderStream::new(file.take(len));
     let mut h = HeaderMap::new();
     h.insert(header::CONTENT_TYPE, "audio/mpeg".parse().unwrap());
-    h.insert(header::CONTENT_DISPOSITION, format!("inline; filename=\"{}\"", download_name).parse().unwrap());
+    let disp = content_disposition(&download_name);
+    let disp_val = disp.parse().unwrap_or_else(|_| "inline; filename=\"audio.mp3\"".parse().unwrap());
+    h.insert(header::CONTENT_DISPOSITION, disp_val);
     h.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
     h.insert(header::CONTENT_LENGTH, len.to_string().parse().unwrap());
     if status == StatusCode::PARTIAL_CONTENT {
