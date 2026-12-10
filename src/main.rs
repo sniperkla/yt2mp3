@@ -38,7 +38,7 @@ const FRONTEND: &str = include_str!("../frontend.html");
 const MAX_LOG: usize = 200;
 const JOB_TIMEOUT: Duration = Duration::from_secs(900);
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Job {
     id: String,
     url: String,
@@ -50,6 +50,7 @@ struct Job {
     title: String,
     mode: String,
     error: Option<String>,
+    duration: Option<u64>,
 }
 
 impl Job {
@@ -65,6 +66,7 @@ impl Job {
             title: String::new(),
             mode,
             error: None,
+            duration: None,
         }
     }
     fn log(&mut self, msg: &str) {
@@ -171,6 +173,40 @@ async fn update_job(state: &AppState, id: &str, f: impl FnOnce(&mut Job)) {
     if let Some(j) = jobs.get_mut(id) {
         f(j);
     }
+}
+
+/// Finished jobs are written to disk so their result link survives a server restart.
+async fn persist_job(state: &AppState, id: &str) {
+    let job = {
+        let jobs = state.jobs.lock().await;
+        jobs.get(id).cloned()
+    };
+    if let Some(j) = job {
+        if j.state == "done" || j.state == "error" {
+            let dir = StdPath::new(APP_DIR).join("output").join(id);
+            let _ = fs::create_dir_all(&dir).await;
+            if let Ok(text) = serde_json::to_string(&j) {
+                let _ = fs::write(dir.join("job.json"), text).await;
+            }
+        }
+    }
+}
+
+async fn load_jobs() -> HashMap<String, Job> {
+    let mut map = HashMap::new();
+    let root = StdPath::new(APP_DIR).join("output");
+    if let Ok(mut rd) = fs::read_dir(&root).await {
+        while let Ok(Some(e)) = rd.next_entry().await {
+            if e.path().is_dir() {
+                if let Ok(text) = fs::read_to_string(e.path().join("job.json")).await {
+                    if let Ok(j) = serde_json::from_str::<Job>(&text) {
+                        map.insert(j.id.clone(), j);
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 fn subprocess_path_env(cmd: &mut Command) {
@@ -653,11 +689,25 @@ async fn run_job(state: AppState, job_id: String, url: String, mode: String) {
 
     match result {
         Ok(()) => {
+            // Publish the real length so the UI can show it even when a browser
+            // cannot read the metadata of a very large MP3 through a proxy.
+            let dur = {
+                let jobs = state.jobs.lock().await;
+                jobs.get(&job_id)
+                    .and_then(|j| j.result_path.as_ref())
+                    .map(|p| StdPath::new(p).to_path_buf())
+            };
+            let secs = match dur {
+                Some(p) => probe_duration(&p).await.map(|d| d.round() as u64),
+                None => None,
+            };
             update_job(&state, &job_id, |j| {
                 j.state = "done".into();
                 j.finished_at = Some(now_ms());
+                j.duration = secs;
             })
             .await;
+            persist_job(&state, &job_id).await;
         }
         Err(e) => {
             let timed_out = e == "Timeout (15 min)";
@@ -672,6 +722,7 @@ async fn run_job(state: AppState, job_id: String, url: String, mode: String) {
                 }
             })
             .await;
+            persist_job(&state, &job_id).await;
         }
     }
     let _ = fs::remove_dir_all(&tmpdir).await;
@@ -824,51 +875,110 @@ fn content_disposition(unicode_name: &str) -> String {
     format!("inline; filename=\"{}\"; filename*=UTF-8''{}", ascii, pct)
 }
 
-async fn api_download(
-    State(state): State<AppState>,
-    Path(job_id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
+/// Resolve the final MP3 for a completed job.
+async fn ready_file(state: &AppState, job_id: &str) -> Result<(PathBuf, String), Response> {
     let job = {
         let jobs = state.jobs.lock().await;
-        jobs.get(&job_id).cloned()
+        jobs.get(job_id).cloned()
     };
     let job = match job {
         Some(j) => j,
-        None => {
-            return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Job not found"})))
-                .into_response()
-        }
+        None => return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Job not found"}))).into_response()),
     };
     if job.state != "done" {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": format!("Job still {}", job.state)})),
-        )
-            .into_response();
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("Job still {}", job.state)}))).into_response());
     }
     let path = match &job.result_path {
         Some(p) => PathBuf::from(p),
-        None => {
-            return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "MP3 not found"})))
-                .into_response()
-        }
+        None => return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "MP3 not found"}))).into_response()),
     };
-    let mut file = match fs::File::open(&path).await {
-        Ok(f) => f,
-        Err(_) => {
-            return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "MP3 not found"})))
-                .into_response()
-        }
-    };
-    let total = file.metadata().await.map(|m| m.len()).unwrap_or(0);
-    let download_name = if job.title.is_empty() {
+    let name = if job.title.is_empty() {
         path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "audio.mp3".into())
     } else {
         format!("{}.mp3", sanitize(&job.title))
     };
+    Ok((path, name))
+}
 
-    // Parse single Range header ("bytes=START-END" / "bytes=START-" / "bytes=-N")
+/// Fast path: decode with ffmpeg, encode with Shine (fixed-point, several times
+/// faster than LAME), then remux with ffmpeg so the file gets a clean Info frame.
+async fn shine_derivative(result: &StdPath, out: &StdPath, seconds: Option<u64>) -> Result<(), String> {
+    let shine = PathBuf::from(format!("{}/bin/shineenc", APP_DIR));
+    if !shine.exists() { return Err("shine missing".into()); }
+    let tmp = out.with_extension("building");
+    let _ = fs::remove_file(&tmp).await;
+
+    let mut ff = Command::new(FFMPEG);
+    ff.arg("-y").arg("-v").arg("error");
+    if let Some(s) = seconds { ff.arg("-t").arg(s.to_string()); }
+    ff.arg("-i").arg(result).arg("-vn").arg("-ac").arg("1")
+      .arg("-f").arg("wav").arg("-acodec").arg("pcm_s16le").arg("-")
+      .stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut ffc = ff.spawn().map_err(|e| e.to_string())?;
+    let mut ffout = ffc.stdout.take().ok_or_else(|| "ffmpeg stdout missing".to_string())?;
+
+    let mut sh = Command::new(&shine);
+    sh.arg("-q").arg("-m").arg("-Q").arg("0").arg("-b").arg("64")
+      .arg("-").arg(&tmp)
+      .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut shc = sh.spawn().map_err(|e| e.to_string())?;
+    let mut shstdin = shc.stdin.take().ok_or_else(|| "shine stdin missing".to_string())?;
+    tokio::spawn(async move { let _ = tokio::io::copy(&mut ffout, &mut shstdin).await; });
+
+    let fs_res = timeout(JOB_TIMEOUT, ffc.wait()).await;
+    let ss_res = timeout(JOB_TIMEOUT, shc.wait()).await;
+    let f_ok = matches!(fs_res, Ok(Ok(st)) if st.success());
+    let s_ok = matches!(ss_res, Ok(Ok(st)) if st.success());
+    let len = fs::metadata(&tmp).await.map(|m| m.len()).unwrap_or(0);
+    if !f_ok || !s_ok || len == 0 {
+        let _ = fs::remove_file(&tmp).await;
+        return Err("shine derivative failed".into());
+    }
+    // Remux (stream copy) to write a proper Xing/Info header for browsers.
+    let mut mux = Command::new(FFMPEG);
+    mux.arg("-y").arg("-v").arg("error").arg("-i").arg(&tmp)
+       .arg("-codec:a").arg("copy").arg("-map_metadata").arg("-1")
+       .arg("-f").arg("mp3").arg(out)
+       .stdout(Stdio::null()).stderr(Stdio::piped());
+    let o = timeout(JOB_TIMEOUT, mux.output()).await.map_err(|_| "Timeout (15 min)".to_string())?
+        .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&tmp).await;
+    if o.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&o.stderr).to_string()) }
+}
+
+/// Create a small preview clip or a lighter full copy from the finished MP3.
+/// Both are small, freshly encoded files with clean duration metadata, so
+/// browsers that choke on a 60 MB concatenated file still show a length and play.
+async fn make_derivative(result: &StdPath, out: &StdPath, seconds: Option<u64>) -> Result<(), String> {
+    if let Ok(m) = fs::metadata(out).await {
+        if m.len() > 0 { return Ok(()); }
+    }
+    if shine_derivative(result, out, seconds).await.is_ok() { return Ok(()); }
+    let tmp = out.with_extension("building");
+    let _ = fs::remove_file(&tmp).await;
+    let mut ff = Command::new(FFMPEG);
+    ff.arg("-y").arg("-v").arg("error").arg("-i").arg(result);
+    if let Some(s) = seconds { ff.arg("-t").arg(s.to_string()); }
+    ff.arg("-vn").arg("-ac").arg("1").arg("-codec:a").arg("libmp3lame")
+      .arg("-b:a").arg("64k").arg("-map_metadata").arg("-1")
+      .arg("-f").arg("mp3")
+      .arg(&tmp).stdout(Stdio::null()).stderr(Stdio::piped());
+    let o = timeout(JOB_TIMEOUT, ff.output()).await
+        .map_err(|_| "Timeout (15 min)".to_string())?
+        .map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).to_string());
+    }
+    fs::rename(&tmp, out).await.map_err(|e| e.to_string())
+}
+
+/// Stream a file with byte-range support and panic-free headers.
+async fn serve_file(path: &StdPath, name: &str, attachment: bool, headers: &HeaderMap) -> Response {
+    let mut file = match fs::File::open(path).await {
+        Ok(f) => f,
+        Err(_) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "MP3 not found"}))).into_response(),
+    };
+    let total = file.metadata().await.map(|m| m.len()).unwrap_or(0);
     let mut status = StatusCode::OK;
     let mut start: u64 = 0;
     let mut end: u64 = total.saturating_sub(1);
@@ -903,9 +1013,11 @@ async fn api_download(
     let stream = ReaderStream::new(file.take(len));
     let mut h = HeaderMap::new();
     h.insert(header::CONTENT_TYPE, "audio/mpeg".parse().unwrap());
-    let disp = content_disposition(&download_name);
-    let disp_val = disp.parse().unwrap_or_else(|_| "inline; filename=\"audio.mp3\"".parse().unwrap());
-    h.insert(header::CONTENT_DISPOSITION, disp_val);
+    let raw = content_disposition(name);
+    let disp = if attachment {
+        raw.replacen("inline;", "attachment;", 1)
+    } else { raw };
+    h.insert(header::CONTENT_DISPOSITION, disp.parse().unwrap_or_else(|_| "inline; filename=\"audio.mp3\"".parse().unwrap()));
     h.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
     h.insert(header::CONTENT_LENGTH, len.to_string().parse().unwrap());
     if status == StatusCode::PARTIAL_CONTENT {
@@ -914,13 +1026,61 @@ async fn api_download(
     (status, h, Body::from_stream(stream)).into_response()
 }
 
+async fn api_download(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (path, name) = match ready_file(&state, &job_id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    serve_file(&path, &name, true, &headers).await
+}
+
+/// A tiny 30-second clip with clean metadata: instant preview even for very long songs.
+async fn api_preview(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (path, name) = match ready_file(&state, &job_id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let out_dir = path.parent().unwrap_or(StdPath::new(APP_DIR));
+    let preview = out_dir.join(".preview.mp3");
+    if let Err(e) = make_derivative(&path, &preview, Some(30)).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
+    }
+    serve_file(&preview, &format!("preview - {}", name), false, &headers).await
+}
+
+/// A mono 64 kbps full copy - roughly 1/3 the size, for slow links and proxies.
+async fn api_lite(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (path, name) = match ready_file(&state, &job_id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let out_dir = path.parent().unwrap_or(StdPath::new(APP_DIR));
+    let lite = out_dir.join(".lite.mp3");
+    if let Err(e) = make_derivative(&path, &lite, None).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
+    }
+    serve_file(&lite, &format!("{} (lite)", name), true, &headers).await
+}
+
 #[tokio::main]
 async fn main() {
     let _ = fs::create_dir_all(StdPath::new(APP_DIR).join("output")).await;
     tokio::spawn(cleanup_loop());
 
     let state = AppState {
-        jobs: Arc::new(Mutex::new(HashMap::new())),
+        jobs: Arc::new(Mutex::new(load_jobs().await)),
         limiter: Arc::new(Mutex::new(HashMap::new())),
         sem: Arc::new(Semaphore::new(1)),
     };
@@ -930,6 +1090,8 @@ async fn main() {
         .route("/api/status/{id}", get(api_status))
         .route("/api/events/{id}", get(api_events))
         .route("/api/download/{id}", get(api_download))
+        .route("/api/preview/{id}", get(api_preview))
+        .route("/api/lite/{id}", get(api_lite))
         .with_state(state);
 
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(9995);

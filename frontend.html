@@ -131,10 +131,17 @@ button#convert:disabled{opacity:.5;cursor:not-allowed}
   border:1px solid rgba(52,211,153,.22);
 }
 .song-title{
-  font-size:1.05rem;font-weight:700;margin:10px 0 14px;line-height:1.35;
+  font-size:1.05rem;font-weight:700;margin:10px 0 6px;line-height:1.35;
   color:#e2e8f0;
 }
+.song-meta{font-size:.8rem;color:var(--muted);margin-bottom:12px}
 audio#preview{width:100%;height:44px;margin-bottom:16px;border-radius:10px}
+.lite-btn{
+  display:inline-flex;align-items:center;height:46px;padding:0 18px;border-radius:12px;
+  color:var(--muted);border:1px solid var(--border);background:rgba(255,255,255,.03);
+  text-decoration:none;font-size:.85rem;font-weight:700;
+}
+.lite-btn:hover{color:var(--text);border-color:rgba(255,255,255,.2)}
 .actions{display:flex;gap:10px;flex-wrap:wrap}
 .download-btn{
   display:inline-flex;align-items:center;gap:8px;
@@ -197,9 +204,11 @@ footer{color:var(--muted);font-size:.78rem;text-align:center;margin-top:28px}
     <div id="result" class="result hide">
       <div class="badge done">Ready to play</div>
       <h2 id="songTitle" class="song-title"></h2>
+      <div id="songMeta" class="song-meta"></div>
       <audio id="preview" controls preload="metadata"></audio>
       <div class="actions">
         <a id="download" class="download-btn" href="#">⬇ Download MP3</a>
+        <a id="downloadLite" class="lite-btn" href="#">Smaller file (~⅓ size)</a>
         <button id="again" class="ghost-btn" type="button" onclick="reset()">Convert another</button>
       </div>
     </div>
@@ -217,6 +226,12 @@ function setStatus(html) {
 }
 
 var elapsedTimer = null;
+
+function fmtDuration(sec) {
+  sec = Math.round(sec);
+  var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : String(m)) + ':' + String(s).padStart(2, '0');
+}
 
 function videoIdFromUrl(u) {
   if (!u) return null;
@@ -294,12 +309,19 @@ function applyStatus(data, finish) {
     if (sp) sp.classList.add('hide');
     var result = document.getElementById('result');
     var titleEl = document.getElementById('songTitle');
+    var metaEl = document.getElementById('songMeta');
     var preview = document.getElementById('preview');
     var download = document.getElementById('download');
+    var downloadLite = document.getElementById('downloadLite');
     titleEl.textContent = data.title || 'Your audio is ready';
-    preview.src = '/api/download/' + data.id;
+    metaEl.textContent = data.duration ? ('Length ' + fmtDuration(data.duration)) : '';
+    // A small, clean clip gives a real duration and instant playback even for
+    // very long songs where a big streamed MP3 may fail to report metadata.
+    preview.src = '/api/preview/' + data.id;
     download.href = '/api/download/' + data.id;
     download.setAttribute('download', (data.title || 'audio') + '.mp3');
+    downloadLite.href = '/api/lite/' + data.id;
+    downloadLite.setAttribute('download', (data.title || 'audio') + ' (lite).mp3');
     result.className = 'result';
     btn.disabled = false;
     finish();
@@ -387,6 +409,7 @@ function reset() {
   var preview = document.getElementById('preview');
   result.className = 'result hide';
   status.className = 'status hide';
+  document.getElementById('songMeta').textContent = '';
   preview.removeAttribute('src');
   document.getElementById('url').value = '';
   document.getElementById('convert').disabled = false;
