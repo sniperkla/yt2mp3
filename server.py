@@ -108,7 +108,24 @@ button#convert:disabled{opacity:.5;cursor:not-allowed}
   margin-top:20px;padding:16px;border-radius:14px;
   background:#0a0a11;border:1px solid var(--border);
 }
-.status.hide,.result.hide{display:none}
+.status.hide,.result.hide,.source-preview.hide{display:none}
+.source-preview{
+  display:flex;gap:16px;align-items:center;
+  margin-top:18px;padding:14px;border-radius:14px;
+  background:#0a0a11;border:1px solid var(--border);
+}
+.source-preview img{
+  width:168px;aspect-ratio:16/9;object-fit:cover;border-radius:10px;flex-shrink:0;
+  background:#16161f;
+}
+.source-meta{min-width:0}
+.source-label{
+  font-size:.7rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);
+}
+.source-title{font-size:.95rem;font-weight:600;color:#e2e8f0;margin:4px 0 6px;line-height:1.35}
+.source-meta a{color:var(--muted);font-size:.8rem;text-decoration:none}
+.source-meta a:hover{color:var(--text)}
+@media (max-width:520px){ .source-preview{flex-direction:column;align-items:stretch} .source-preview img{width:100%} }
 .line{
   margin-top:10px;font-family:ui-monospace,Menlo,monospace;font-size:.78rem;
   color:var(--muted);white-space:pre-wrap;word-break:break-word;max-height:160px;overflow:auto;
@@ -182,6 +199,15 @@ footer{color:var(--muted);font-size:.78rem;text-align:center;margin-top:28px}
     </form>
     <p class="hint">Supports youtube.com and youtu.be links. Files are kept for 1 hour.</p>
 
+    <div id="sourcePreview" class="source-preview hide">
+      <img id="sourceThumb" alt="Video thumbnail">
+      <div class="source-meta">
+        <div class="source-label">Converting this video</div>
+        <div id="sourceTitle" class="source-title">\u2026</div>
+        <a id="sourceLink" href="#" target="_blank" rel="noopener">Open on YouTube ↗</a>
+      </div>
+    </div>
+
     <div id="status" class="status hide">
       <div class="badge running"><span class="spinner"></span>Converting</div>
       <div class="progress"><div class="bar"></div></div>
@@ -210,6 +236,24 @@ function setStatus(html) {
   status.innerHTML = html;
 }
 
+var elapsedTimer = null;
+
+function videoIdFromUrl(u) {
+  if (!u) return null;
+  var m = u.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/|live\/)|youtu\.be\/)([\w-]{6,})/);
+  return m ? m[1] : null;
+}
+
+function showSourcePreview(url) {
+  var card = document.getElementById('sourcePreview');
+  var id = videoIdFromUrl(url);
+  if (!id) { card.classList.add('hide'); return; }
+  document.getElementById('sourceThumb').src = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
+  document.getElementById('sourceLink').href = 'https://www.youtube.com/watch?v=' + id;
+  document.getElementById('sourceTitle').textContent = '\u2026';
+  card.classList.remove('hide');
+}
+
 function convert() {
   var url = document.getElementById('url').value.trim();
   var btn = document.getElementById('convert');
@@ -220,9 +264,16 @@ function convert() {
     return;
   }
   btn.disabled = true;
+  showSourcePreview(url);
+  if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
+  var startedAt = Date.now();
+  elapsedTimer = setInterval(function() {
+    var el = document.getElementById('elapsed');
+    if (el) el.textContent = Math.round((Date.now() - startedAt) / 1000) + 's';
+  }, 1000);
   result.className = 'result hide';
   preview.removeAttribute('src');
-  setStatus('<div class="badge running"><span class="spinner"></span>Converting</div>' +
+  setStatus('<div class="badge running"><span class="spinner"></span>Converting \u00b7 <span id="elapsed">0s</span></div>' +
             '<div class="progress"><div class="bar"></div></div>' +
             '<div class="line">Submitting job…</div>');
 
@@ -250,13 +301,17 @@ function applyStatus(data, finish) {
   var btn = document.getElementById('convert');
   var status = document.getElementById('status');
   if (data.error && !data.state) {
+    if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
     setStatus('<div class="badge error">Error</div><div class="line">' + data.error + '</div>');
     btn.disabled = false;
     finish();
     return true;
   }
   if (data.state === 'done') {
+    if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
     status.className = 'status hide';
+    var sp = document.getElementById('sourcePreview');
+    if (sp) sp.classList.add('hide');
     var result = document.getElementById('result');
     var titleEl = document.getElementById('songTitle');
     var preview = document.getElementById('preview');
@@ -271,10 +326,15 @@ function applyStatus(data, finish) {
     return true;
   }
   if (data.state === 'error') {
+    if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
     setStatus('<div class="badge error">Error</div><div class="line">' + (data.error || 'Conversion failed') + '</div>');
     btn.disabled = false;
     finish();
     return true;
+  }
+  if (data.title) {
+    var stEl = document.getElementById('sourceTitle');
+    if (stEl) stEl.textContent = data.title;
   }
   var msg = 'State: ' + data.state + '\n';
   if (data.log && data.log.length) {
@@ -335,8 +395,13 @@ function pollFallback(jobId) {
 
 // Bind the Convert button after the DOM exists; no inline onsubmit/onclick.
 document.getElementById('convert').addEventListener('click', convert);
+document.getElementById('url').addEventListener('input', function() {
+  showSourcePreview(this.value.trim());
+});
 
 function reset() {
+  var sp = document.getElementById('sourcePreview');
+  if (sp) sp.classList.add('hide');
   var result = document.getElementById('result');
   var status = document.getElementById('status');
   var preview = document.getElementById('preview');

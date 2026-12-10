@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncSeekExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader},
     process::Command,
     sync::{Mutex, Semaphore},
     time::timeout,
@@ -305,23 +305,63 @@ async fn run_job(state: AppState, job_id: String, url: String) {
             .stderr(Stdio::piped());
         subprocess_path_env(&mut cmd);
 
-        let out = timeout(JOB_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| "Timeout (15 min)".to_string())?
-            .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        for line in stdout.lines() {
-            update_job(&state, &job_id, |j| j.log(line)).await;
-        }
-        for line in stderr.lines() {
-            update_job(&state, &job_id, |j| j.log(&format!("STDERR: {}", line))).await;
-        }
+        // Stream yt-dlp output line-by-line so the UI updates live during
+        // extraction/download instead of appearing stuck until it finishes.
+        let mut child = cmd.spawn().map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
+        let so = child.stdout.take().expect("stdout piped");
+        let se = child.stderr.take().expect("stderr piped");
+        let reader_state = state.clone();
+        let reader_id = job_id.clone();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut lines = BufReader::new(so).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                buf.push_str(&line);
+                buf.push('\n');
+                if let Some(dest) = line.split("[download] Destination: ").nth(1) {
+                    let stem = match dest.rfind('.') {
+                        Some(p) => &dest[..p],
+                        None => dest,
+                    };
+                    let stem = stem.trim().to_string();
+                    if !stem.is_empty() {
+                        let st = reader_state.clone();
+                        let id = reader_id.clone();
+                        update_job(&st, &id, |j| { j.title = stem.clone(); }).await;
+                    }
+                }
+                update_job(&reader_state, &reader_id, |j| j.log(&line)).await;
+            }
+            buf
+        });
+        let err_state = state.clone();
+        let err_id = job_id.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut lines = BufReader::new(se).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                buf.push_str(&line);
+                buf.push('\n');
+                update_job(&err_state, &err_id, |j| j.log(&format!("STDERR: {}", line))).await;
+            }
+            buf
+        });
+        let wait_res = timeout(JOB_TIMEOUT, child.wait()).await;
+        let status = match wait_res {
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err("Timeout (15 min)".to_string());
+            }
+            Ok(Err(e)) => return Err(format!("Failed to run yt-dlp: {}", e)),
+            Ok(Ok(st)) => st,
+        };
+        let stdout = stdout_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.unwrap_or_default();
         let combined = format!("{}{}", stdout, stderr);
         if combined.contains("Sign in to confirm") || combined.contains("LOGIN_REQUIRED") {
             return Err("Session expired: YouTube requires sign-in. Ask the OpenBot agent to refresh the browser cookies.".into());
         }
-        if !out.status.success() && stdout.is_empty() && stderr.is_empty() {
+        if !status.success() && stdout.is_empty() && stderr.is_empty() {
             return Err("yt-dlp failed".into());
         }
 
@@ -346,7 +386,9 @@ async fn run_job(state: AppState, job_id: String, url: String) {
         fs::create_dir_all(&out_dir).await.map_err(|e| e.to_string())?;
         let mp3_path = out_dir.join(format!("{}.mp3", sanitize(&title)));
 
+        update_job(&state, &job_id, |j| j.log("Download finished. Converting audio to MP3...")).await;
         encode_mp3(&webm, &mp3_path, &tmpdir).await?;
+        update_job(&state, &job_id, |j| j.log("MP3 encoding finished.")).await;
 
         update_job(&state, &job_id, |j| {
             j.title = title.clone();
