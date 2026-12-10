@@ -48,11 +48,12 @@ struct Job {
     finished_at: Option<u64>,
     result_path: Option<String>,
     title: String,
+    mode: String,
     error: Option<String>,
 }
 
 impl Job {
-    fn new(id: String, url: String) -> Self {
+    fn new(id: String, url: String, mode: String) -> Self {
         Self {
             id,
             url,
@@ -62,6 +63,7 @@ impl Job {
             finished_at: None,
             result_path: None,
             title: String::new(),
+            mode,
             error: None,
         }
     }
@@ -84,6 +86,7 @@ struct AppState {
 #[derive(Deserialize)]
 struct ConvertReq {
     url: Option<String>,
+    mode: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -182,9 +185,10 @@ async fn probe_duration(path: &StdPath) -> Option<f64> {
     let text = String::from_utf8_lossy(&out.stderr);
     for part in text.split("Duration:").skip(1) {
         let t = part.trim_start();
-        let mut it = t.split(|c: char| c == ',' || c.is_whitespace());
+        let hms = t.split(',').next()?;
+        let mut it = hms.split(':');
         let h: f64 = it.next()?.parse().ok()?;
-        let m: f64 = it.next()?.strip_suffix(':')?.parse().ok()?;
+        let m: f64 = it.next()?.parse().ok()?;
         let sec: f64 = it.next()?.parse().ok()?;
         return Some(h * 3600.0 + m * 60.0 + sec);
     }
@@ -207,12 +211,100 @@ async fn ffmpeg_encode(input: &StdPath, output: &StdPath, extra: &[&str]) -> Res
     }
 }
 
-async fn encode_mp3(input: &StdPath, output: &StdPath, tmpdir: &StdPath) -> Result<(), String> {
+
+async fn concat_mp3_parts(parts: &[PathBuf], tmpdir: &StdPath, output: &StdPath) -> Result<(), String> {
+    let list_path = tmpdir.join("concat.txt");
+    let mut content = String::new();
+    for p in parts {
+        content.push_str(&format!("file '{}'\n", p.display().to_string().replace('\'', "'\\''")));
+    }
+    fs::write(&list_path, content).await.map_err(|e| e.to_string())?;
+    let mut cat = Command::new(FFMPEG);
+    cat.arg("-y").arg("-f").arg("concat").arg("-safe").arg("0")
+       .arg("-i").arg(&list_path)
+       .arg("-codec:a").arg("copy").arg("-map_metadata").arg("-1")
+       .arg(output).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let o = timeout(JOB_TIMEOUT, cat.output()).await
+        .map_err(|_| "Timeout (15 min)".to_string())?
+        .map_err(|e| format!("concat failed: {}", e))?;
+    if o.status.success() { Ok(()) } else { Err("concat failed".to_string()) }
+}
+
+async fn shine_segment(shine: PathBuf, input: String, chunk_path: PathBuf, start: f64, len: f64, quality: &'static str) -> Result<PathBuf, String> {
+    let mut ff = Command::new(FFMPEG);
+    ff.arg("-y").arg("-v").arg("error")
+      .arg("-ss").arg(format!("{:.3}", start)).arg("-t").arg(format!("{:.3}", len))
+      .arg("-i").arg(&input)
+      .arg("-vn").arg("-f").arg("wav").arg("-acodec").arg("pcm_s16le").arg("-")
+      .stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut ffc = ff.spawn().map_err(|e| format!("ffmpeg spawn: {}", e))?;
+    let mut ffout = ffc.stdout.take().ok_or_else(|| "ffmpeg stdout missing".to_string())?;
+
+    let mut sh = Command::new(&shine);
+    sh.arg("-q").arg("-Q").arg(quality).arg("-b").arg("192").arg("-").arg(&chunk_path)
+      .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut shc = sh.spawn().map_err(|e| format!("shine spawn: {}", e))?;
+    let mut shstdin = shc.stdin.take().ok_or_else(|| "shine stdin missing".to_string())?;
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut ffout, &mut shstdin).await;
+    });
+
+    let fs_res = timeout(JOB_TIMEOUT, ffc.wait()).await;
+    let ss_res = timeout(JOB_TIMEOUT, shc.wait()).await;
+    let f_ok = matches!(fs_res, Ok(Ok(st)) if st.success());
+    let s_ok = matches!(ss_res, Ok(Ok(st)) if st.success());
+    if f_ok && s_ok {
+        if let Ok(m) = fs::metadata(&chunk_path).await {
+            if m.len() > 0 { return Ok(chunk_path); }
+        }
+    }
+    eprintln!("shine_segment failed: ffmpeg_ok={} shine_ok={} start={} len={} chunk={}", f_ok, s_ok, start, len, chunk_path.display());
+    let _ = fs::remove_file(&chunk_path).await;
+    Err("shine segment failed".to_string())
+}
+
+/// Parallel-chunk encode using the Shine encoder (fixed-point, ~3x faster than LAME at comparable quality).
+async fn shine_chunk_encode(input: &StdPath, output: &StdPath, tmpdir: &StdPath, dur: f64, chunks: usize, quality: &'static str) -> Result<(), String> {
+    let shine = PathBuf::from(format!("{}/bin/shineenc", APP_DIR));
+    let seg = (dur / chunks as f64).ceil().max(1.0);
+    let chunk_dir = tmpdir.join("shine_chunks");
+    fs::create_dir_all(&chunk_dir).await.map_err(|e| e.to_string())?;
+    let in_s = input.to_string_lossy().to_string();
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..chunks {
+        let start = seg * i as f64;
+        let len = seg.min(dur - start).max(0.0);
+        if len <= 0.0 { break; }
+        let chunk_path = chunk_dir.join(format!("chunk_{:03}.mp3", i));
+        set.spawn(shine_segment(shine.clone(), in_s.clone(), chunk_path, start, len, quality));
+    }
+    let mut parts: Vec<PathBuf> = Vec::new();
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(p)) => parts.push(p),
+            _ => return Err("shine chunk failed".to_string()),
+        }
+    }
+    if parts.len() <= 1 { return Err("shine produced too few chunks".to_string()); }
+    parts.sort();
+    concat_mp3_parts(&parts, tmpdir, output).await
+}
+
+async fn encode_mp3(input: &StdPath, output: &StdPath, tmpdir: &StdPath, mode: &str) -> Result<(), String> {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     if cores >= 2 {
         if let Some(dur) = probe_duration(input).await {
             if dur >= 60.0 {
                 let chunks = cores.min(4);
+                // Fast lanes: Shine chunked encode (falls through to LAME chunked on any failure).
+                // mode: "fast" = Shine Q0 (no psychoacoustic model), "balanced" = Shine Q1, "best" = LAME only.
+                if mode != "best" && StdPath::new(APP_DIR).join("bin/shineenc").exists() {
+                    let quality = if mode == "fast" { "0" } else { "1" };
+                    match shine_chunk_encode(input, output, tmpdir, dur, chunks, quality).await {
+                        Ok(()) => return Ok(()),
+                        Err(e) => eprintln!("shine chunk encode failed, falling back to lame: {}", e),
+                    }
+                }
                 let seg = (dur / chunks as f64).ceil().max(1.0);
                 let chunk_dir = tmpdir.join("chunks");
                 let _ = fs::create_dir_all(&chunk_dir).await;
@@ -248,23 +340,19 @@ async fn encode_mp3(input: &StdPath, output: &StdPath, tmpdir: &StdPath) -> Resu
                 }
                 if ok && parts.len() > 1 {
                     parts.sort();
-                    let list_path = tmpdir.join("concat.txt");
-                    let mut content = String::new();
-                    for p in &parts {
-                        content.push_str(&format!("file '{}'\n", p.display().to_string().replace('\'', "'\\''")));
-                    }
-                    if fs::write(&list_path, content).await.is_ok() {
-                        let mut cat = Command::new(FFMPEG);
-                        cat.arg("-y").arg("-f").arg("concat").arg("-safe").arg("0")
-                           .arg("-i").arg(&list_path)
-                           .arg("-codec:a").arg("copy").arg("-map_metadata").arg("-1")
-                           .arg(output).stdout(Stdio::piped()).stderr(Stdio::piped());
-                        if let Ok(Ok(o)) = timeout(JOB_TIMEOUT, cat.output()).await {
-                            if o.status.success() { return Ok(()); }
-                        }
-                    }
+                    if concat_mp3_parts(&parts, tmpdir, output).await.is_ok() { return Ok(()); }
                 }
                 // fall through to single encode on any parallel failure
+            }
+        }
+    }
+    // Short audio in fast mode: single Shine Q0 pass (decode pipe -> shine).
+    if mode == "fast" {
+        let shine = PathBuf::from(format!("{}/bin/shineenc", APP_DIR));
+        if shine.exists() {
+            let inp = input.to_string_lossy().to_string();
+            if shine_segment(shine, inp, output.to_path_buf(), 0.0, 360000.0, "0").await.is_ok() {
+                return Ok(());
             }
         }
     }
@@ -397,7 +485,7 @@ async fn stream_convert(
 
 
 /// Download the audio to a temp file, then encode (parallel chunks for longer audio).
-async fn download_convert(state: &AppState, job_id: String, url: &str, tmpdir: &StdPath) -> Result<(), String> {
+async fn download_convert(state: &AppState, job_id: String, url: &str, tmpdir: &StdPath, mode: &str) -> Result<(), String> {
         // yt-dlp (recipe unchanged from the Python version, plus chunked-download tuning)
         let mut cmd = Command::new(YT_DLP);
         cmd.arg("--no-playlist")
@@ -498,7 +586,7 @@ async fn download_convert(state: &AppState, job_id: String, url: &str, tmpdir: &
         let mp3_path = out_dir.join(format!("{}.mp3", sanitize(&title)));
 
         update_job(&state, &job_id, |j| j.log("Download finished. Converting audio to MP3...")).await;
-        encode_mp3(&webm, &mp3_path, &tmpdir).await?;
+        encode_mp3(&webm, &mp3_path, &tmpdir, mode).await?;
         update_job(&state, &job_id, |j| j.log("MP3 encoding finished.")).await;
 
         update_job(&state, &job_id, |j| {
@@ -513,7 +601,7 @@ async fn download_convert(state: &AppState, job_id: String, url: &str, tmpdir: &
         Ok(())
 }
 
-async fn run_job(state: AppState, job_id: String, url: String) {
+async fn run_job(state: AppState, job_id: String, url: String, mode: String) {
     let _permit = match state.sem.clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => return,
@@ -532,7 +620,7 @@ async fn run_job(state: AppState, job_id: String, url: String) {
 
         // Primary path: download, then parallel-chunk encode (fastest total time on this CPU).
         // Streaming is the fallback if the download path fails (except login expiry, which is fatal).
-        match download_convert(&state, job_id.clone(), &url, &tmpdir).await {
+        match download_convert(&state, job_id.clone(), &url, &tmpdir, &mode).await {
             Ok(()) => Ok(()),
             Err(e) if e.starts_with("Session expired") => Err(e),
             Err(e) => {
@@ -639,12 +727,17 @@ async fn api_convert(
         )
             .into_response();
     }
+    let mode = match req.mode.as_deref() {
+        Some("fast") => "fast".to_string(),
+        Some("best") => "best".to_string(),
+        _ => "balanced".to_string(),
+    };
     let job_id = format!("conv-{}", now_ms());
-    let job = Job::new(job_id.clone(), url.clone());
+    let job = Job::new(job_id.clone(), url.clone(), mode.clone());
     state.jobs.lock().await.insert(job_id.clone(), job);
     let st = state.clone();
     let spawn_id = job_id.clone();
-    tokio::spawn(async move { run_job(st, spawn_id, url).await });
+    tokio::spawn(async move { run_job(st, spawn_id, url, mode).await });
     (StatusCode::OK, Json(serde_json::json!({"job_id": job_id, "state": "running"}))).into_response()
 }
 
